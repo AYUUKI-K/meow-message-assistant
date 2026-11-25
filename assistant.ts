@@ -65,6 +65,16 @@ export function startAssistant(): void {
   }
 
   const { host, shadow, $, ui, reader, archive } = createAssistantUi(doc);
+  const readerTools = $('.reader-tools');
+  const readerToolsToggle = $('.reader-tools-toggle');
+  const readerHead = $('.reader-head');
+  const readerActions = $('.reader-actions');
+  let compactTools = false;
+  const setReaderTools = (open: boolean) => {
+    readerTools.hidden = archiveMode || (compactTools && !open);
+    readerToolsToggle.setAttribute('aria-expanded', String(compactTools && open));
+    if (!open) reader.settings.open = false;
+  };
   let toastTimer = 0;
   const listen = (target, type, fn, options) => {
     target.addEventListener(type, fn, options);
@@ -185,7 +195,7 @@ export function startAssistant(): void {
     readerLoad++;
     reader.panel.hidden = reader.mask.hidden = true;
     reader.frame.removeAttribute('srcdoc');
-    ui.wrap.classList.remove('compact');
+    setReaderTools(false);
   };
   const currentFloor = () => findCurrentFloor(page, doc, chat, messages);
   const contentTop = el => (chat ? getContentTop(chat, el) : 0);
@@ -389,7 +399,8 @@ export function startAssistant(): void {
   function place() {
     const bounds = viewportBounds(page);
     const mobile = bounds.width <= 600;
-    const compact = !!(readerState || archiveMode) && mobile;
+    const short = bounds.height < 450;
+    const compact = mobile || short;
     ui.wrap.classList.toggle('mobile', mobile);
     if (!mobile) ui.wrap.classList.remove('rail-expanded');
     const overlayOpen = !ui.panel.hidden || !reader.panel.hidden;
@@ -403,7 +414,7 @@ export function startAssistant(): void {
     ui.dockHandle.title = railExpanded ? '收起侧边按钮' : '展开侧边按钮';
     ui.wrap.classList.toggle('shelved', ui.panel.hidden);
     ui.wrap.classList.toggle('compact', compact);
-    ui.wrap.classList.toggle('short', bounds.height < 450);
+    ui.wrap.classList.toggle('short', short);
     const height = $('.rail').offsetHeight;
     const width = bounds.width,
       winHeight = bounds.height;
@@ -439,16 +450,27 @@ export function startAssistant(): void {
     ui.side.textContent = onLeft ? '移到右侧' : '移到左侧';
     if (readerState || archiveMode) {
       const readerWidth = mobile ? width : Math.min(1040, width - 64);
-      const readerHeight = mobile ? winHeight : Math.min(900, winHeight - 64);
+      const readerHeight = mobile ? winHeight : Math.min(900, winHeight - (short ? 24 : 64));
       reader.panel.style.left = `${bounds.x + (width - readerWidth) / 2}px`;
       reader.panel.style.top = `${bounds.y + (winHeight - readerHeight) / 2}px`;
       reader.panel.style.width = `${readerWidth}px`;
       reader.panel.style.height = `${readerHeight}px`;
-      const inside = readerDocument();
-      const actions = $('.reader-actions');
+      const nextCompactTools = compact && !archiveMode;
+      if (nextCompactTools !== compactTools) {
+        compactTools = nextCompactTools;
+        readerToolsToggle.hidden = !compactTools;
+        if (compactTools) readerActions.prepend(reader.latest);
+        else readerHead.insertBefore(reader.latest, readerToolsToggle);
+        setReaderTools(false);
+      }
+      if (!compactTools) readerTools.hidden = archiveMode;
+      readerTools.style.setProperty(
+        '--tools-room',
+        `${Math.max(0, reader.panel.clientHeight - readerHead.offsetHeight - $('.reader-swipes').offsetHeight - 8)}px`,
+      );
       $('.reader-options').style.setProperty(
         '--settings-room',
-        `${Math.max(44, reader.panel.clientHeight - actions.offsetTop - actions.offsetHeight - 14)}px`,
+        `${Math.max(44, reader.panel.clientHeight - readerActions.offsetTop - readerActions.offsetHeight - 14)}px`,
       );
     }
   }
@@ -585,11 +607,12 @@ export function startAssistant(): void {
       messageRenderer.mountDocuments(inside, {
         onInteraction: () => {
           reader.settings.open = false;
+          if (compactTools) setReaderTools(false);
           autoReader.pause();
         },
         onEscape: () => {
           if (reader.settings.open) closeSettings();
-          else exitReader();
+          else if (!closeReaderTools()) exitReader();
         },
       });
       inside.scrollingElement.scrollTop = offset;
@@ -601,13 +624,14 @@ export function startAssistant(): void {
       // 在阅读窗口内点击链接不会替换消息，避免丢失返回锚点。
       inside.addEventListener('click', event => {
         reader.settings.open = false;
+        if (compactTools) setReaderTools(false);
         if (event.composedPath().some(el => el.tagName === 'A')) event.preventDefault();
       });
       inside.addEventListener('keydown', event => {
         if (event.key === 'Escape') {
           event.preventDefault();
           if (reader.settings.open) closeSettings();
-          else exitReader();
+          else if (!closeReaderTools()) exitReader();
         }
       });
     };
@@ -914,6 +938,7 @@ export function startAssistant(): void {
   const openCollection = mode => {
     if (busy) return;
     autoReader.pause();
+    setReaderTools(false);
     $('.reader-auto').hidden = true;
     update();
     collectionMode = mode;
@@ -1067,9 +1092,17 @@ export function startAssistant(): void {
     reader.settings.open = false;
     reader.settings.querySelector('summary').focus({ preventScroll: true });
   }
+  function closeReaderTools() {
+    if (!compactTools || readerTools.hidden || reader.panel.hidden) return false;
+    setReaderTools(false);
+    readerToolsToggle.focus({ preventScroll: true });
+    return true;
+  }
+  listen(readerToolsToggle, 'click', () => setReaderTools(readerTools.hidden));
   listen(doc, 'pointerdown', event => {
     const path = event.composedPath();
     if (reader.settings.open && !path.includes(reader.settings)) reader.settings.open = false;
+    if (compactTools && !readerTools.hidden && !path.includes(readerTools) && !path.includes(readerToolsToggle)) setReaderTools(false);
     if (!path.includes(host)) {
       if (!ui.panel.hidden) closePanel();
       if (ui.wrap.classList.contains('rail-expanded')) {
@@ -1094,6 +1127,7 @@ export function startAssistant(): void {
     if (autoReader.running) { autoReader.pause(); return; }
     if (archiveMode) return;
     closePanel();
+    if (compactTools) setReaderTools(false);
     autoReader.start();
   }));
   shadow.querySelectorAll('.auto-speed').forEach(select => {
@@ -1109,7 +1143,7 @@ export function startAssistant(): void {
     if (event.key === 'Escape' || ([' ', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key) &&
       !event.composedPath().some(el => el instanceof page.Element && el.classList.contains('auto-controls')))) autoReader.pause();
     if (event.key === 'Tab' && !ui.panel.hidden) {
-      const controls = [...ui.panel.querySelectorAll('button:not(:disabled),input:not(:disabled)')].filter(
+      const controls = [...ui.panel.querySelectorAll('button:not(:disabled),input:not(:disabled),select,summary,textarea')].filter(
         el => el.getClientRects().length,
       );
       const first = controls[0],
@@ -1130,6 +1164,8 @@ export function startAssistant(): void {
       } else if (!ui.panel.hidden) {
         event.preventDefault();
         closePanel(true);
+      } else if (closeReaderTools()) {
+        event.preventDefault();
       } else if (readerState || archiveMode) {
         event.preventDefault();
         exitReader();
@@ -1152,6 +1188,11 @@ export function startAssistant(): void {
     requestPlace();
     schedule();
   });
+  if (typeof page.ResizeObserver === 'function') {
+    const panelObserver = new page.ResizeObserver(requestPlace);
+    panelObserver.observe(ui.panel);
+    cleanups.push(() => panelObserver.disconnect());
+  }
   if (page.visualViewport) {
     listen(page.visualViewport, 'resize', requestPlace);
     listen(page.visualViewport, 'scroll', requestPlace);

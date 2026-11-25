@@ -1,1 +1,1 @@
-export const SCRIPT_VERSION = '2.9.3';
+export const SCRIPT_VERSION = '2.9.4';
