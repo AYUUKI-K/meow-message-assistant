@@ -14,6 +14,86 @@ const { contentTop, scrollMessageToTop } = await source('positioning');
 const { createMessageTopReturn } = await source('message-top');
 const { createGenerationReturn } = await source('generation-return');
 const { createScrollDiagnostics, scrollGeometry } = await source('scroll-diagnostics');
+const { createAutoReader } = await source('auto-reader');
+
+function autoScrollFixture(onEnd = async () => false) {
+  const frames = new Map();
+  let sequence = 0;
+  const page = {
+    document: { hidden: false },
+    localStorage: { getItem: () => '16', setItem() {} },
+    requestAnimationFrame(callback) { frames.set(++sequence, callback); return sequence; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  };
+  const element = {
+    isConnected: true, scrollTop: 0, scrollHeight: 200, clientHeight: 100,
+    scrollTo({ top, behavior }) {
+      assert.equal(behavior, 'instant');
+      this.scrollTop = Math.round(top);
+    },
+  };
+  const animation = { currentTime: 2, pause() {}, cancel() { this.currentTime = 2; } };
+  let target = element;
+  const auto = createAutoReader({ page, target: () => target, surface: () => ({ animate: () => animation }), onEnd, onChange() {} });
+  return {
+    auto, element, frames,
+    visualTop: () => element.scrollTop - (animation.currentTime - 2),
+    setTarget: value => { target = value; },
+    step(time) {
+      const pending = [...frames.values()];
+      frames.clear();
+      for (const callback of pending) callback(time);
+    },
+  };
+}
+
+test('slow auto-reading keeps its visual progress across rounded native scroll positions', () => {
+  const f = autoScrollFixture();
+  f.auto.start();
+  for (let time = 0; time <= 120; time += 10) {
+    f.step(time);
+    assert.ok(Math.abs(f.visualTop() - .016 * time) < .001);
+  }
+  f.auto.pause();
+  assert.equal(f.visualTop(), f.element.scrollTop);
+  assert.equal(f.frames.size, 0);
+});
+
+test('loading and delayed content do not advance an unread floor', async () => {
+  let advances = 0;
+  const f = autoScrollFixture(async () => { advances++; return false; });
+  f.setTarget(undefined);
+  f.auto.start();
+  f.step(0);
+  f.step(300);
+  f.element.scrollHeight = 100;
+  f.setTarget(f.element);
+  f.step(320);
+  f.step(480);
+  f.element.scrollHeight = 200;
+  f.step(550);
+  assert.equal(advances, 0);
+  assert.ok(f.visualTop() > 0);
+  f.auto.pause();
+});
+
+test('pausing cancels the pending continuation and an old continuation cannot resume scrolling', async () => {
+  let signal, finish;
+  const f = autoScrollFixture(abortSignal => {
+    signal = abortSignal;
+    return new Promise(resolve => { finish = resolve; });
+  });
+  f.element.scrollTop = 100;
+  f.auto.start();
+  f.step(0);
+  f.step(230);
+  assert.ok(signal && !signal.aborted);
+  f.auto.pause();
+  assert.equal(signal.aborted, true);
+  finish(true);
+  await Promise.resolve();
+  assert.equal(f.frames.size, 0);
+});
 function clock(base = {}) {
   let now = 0, next = 0;
   const timers = new Map(), listeners = new Map();

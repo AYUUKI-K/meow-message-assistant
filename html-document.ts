@@ -92,10 +92,13 @@ function documentBridge({ token, theme }: { token: string; theme: string }) {
   document.addEventListener('transitionend', resize, true);
   document.addEventListener('animationend', resize, true);
   document.addEventListener('submit', event => event.preventDefault(), true);
+  const notifyInteraction = () => send('meow-html-interaction');
+  document.addEventListener('pointerdown', notifyInteraction, { capture: true, passive: true });
+  document.addEventListener('wheel', notifyInteraction, { capture: true, passive: true });
   document.addEventListener('click', event => {
     const link = (event.target as Element).closest?.('a[href]');
     if (link && !link.getAttribute('href')?.startsWith('#')) event.preventDefault();
-    send('meow-html-interaction');
+    if (event.detail === 0) notifyInteraction();
     resize();
   });
   window.addEventListener('keydown', event => {

@@ -36,6 +36,7 @@ export function startAssistant(): void {
   let observedLast = -1;
   let readerState = null;
   let readerLoad = 0;
+  let readerLoading = false;
   let generating = false;
   let refreshTimer = 0;
   let archiveMode = false;
@@ -131,7 +132,8 @@ export function startAssistant(): void {
   const isBookmarked = id => bookmarkedIds.has(id);
   const getBookmarkTitle = id => bookmarkedIds.get(id) ?? '';
   const findNeighborId = (from, delta) => {
-    for (let id = from + delta; id >= 0 && id <= lastId(); id += delta)
+    const last = lastId();
+    for (let id = from + delta; id >= 0 && id <= last; id += delta)
       if (!isHiddenUser(id) && (!reader.skipBookmarks.checked || !isBookmarked(id))) return id;
     return null;
   };
@@ -153,24 +155,35 @@ export function startAssistant(): void {
     }
   };
   let continueReading = false;
+  const autoPause = $('.auto-float');
   const autoReader = createAutoReader({
     page,
     target: () => {
       if (disposed || archiveMode || !ui.panel.hidden) return null;
-      return readerState ? readerDocument()?.scrollingElement as HTMLElement ?? null : chat;
+      if (!readerState) return chat;
+      return readerLoading ? undefined : readerDocument()?.scrollingElement as HTMLElement ?? null;
     },
-    onEnd: async () => {
+    surface: () => readerState ? reader.frame : chat,
+    onEnd: async signal => {
       if (!continueReading || !readerState || archiveMode || busy || disposed) return false;
       const nextId = findNeighborId(readerState.id, 1);
       if (nextId === null) return false;
       return new Promise<boolean>(resolve => {
+        let readyTimer: number | undefined;
         const finish = (ok: boolean) => {
           page.clearTimeout(timeout);
+          page.clearTimeout(readyTimer);
           reader.frame.removeEventListener('load', loaded);
+          signal.removeEventListener('abort', cancel);
           resolve(ok && !disposed && readerState?.id === nextId);
         };
-        const loaded = () => page.setTimeout(() => finish(true), 0);
+        const cancel = () => finish(false);
+        const loaded = () => {
+          page.clearTimeout(readyTimer);
+          readyTimer = page.setTimeout(() => finish(!readerLoading), 0);
+        };
         const timeout = page.setTimeout(() => finish(false), 5000);
+        signal.addEventListener('abort', cancel, { once: true });
         reader.frame.addEventListener('load', loaded);
         goTo(nextId, generation, true, 0, { focus: false }).catch(() => finish(false));
       });
@@ -181,7 +194,10 @@ export function startAssistant(): void {
         button.setAttribute('aria-pressed', String(running));
       });
       shadow.querySelectorAll<HTMLSelectElement>('.auto-speed').forEach(select => select.value = String(speed));
-      $('.auto-float').hidden = !running || !reader.panel.hidden;
+      const pauseParent = running && readerState ? reader.panel : ui.wrap;
+      if (autoPause.parentElement !== pauseParent) pauseParent.append(autoPause);
+      autoPause.hidden = !running;
+      if (!running) schedule();
     },
   });
   const hideReader = () => {
@@ -193,6 +209,7 @@ export function startAssistant(): void {
     readerState = null;
     archiveMode = false;
     readerLoad++;
+    readerLoading = false;
     reader.panel.hidden = reader.mask.hidden = true;
     reader.frame.removeAttribute('srcdoc');
     setReaderTools(false);
@@ -591,6 +608,7 @@ export function startAssistant(): void {
     body.prepend(wrapperStyle);
     messageRenderer.unmountDocuments();
     const load = ++readerLoad;
+    readerLoading = true;
     readerState = { id, message, swipeId, raw, text };
     archiveMode = false;
     archive.panel.hidden = true;
@@ -602,6 +620,7 @@ export function startAssistant(): void {
     reader.frame.onload = () => {
       if (disposed || load !== readerLoad || !readerState) return;
       const inside = readerDocument();
+      readerLoading = false;
       if (!inside) return;
       nativeTheme.syncReader(inside);
       messageRenderer.mountDocuments(inside, {
@@ -1138,7 +1157,7 @@ export function startAssistant(): void {
     continueReading = (input as HTMLInputElement).checked;
     shadow.querySelectorAll<HTMLInputElement>('.auto-continue').forEach(other => other.checked = continueReading);
   }));
-  listen($('.auto-float'), 'click', autoReader.pause);
+  listen(autoPause, 'click', autoReader.pause);
   listen(doc, 'keydown', event => {
     if (event.key === 'Escape' || ([' ', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key) &&
       !event.composedPath().some(el => el instanceof page.Element && el.classList.contains('auto-controls')))) autoReader.pause();
@@ -1247,11 +1266,20 @@ export function startAssistant(): void {
     },
   });
   cleanups.push(() => generationReturn.cancel());
+  let lastAutoScrollUpdate = -Infinity;
+  const onChatScroll = () => {
+    if (autoReader.running) {
+      const now = page.performance.now();
+      if (now - lastAutoScrollUpdate < 120) return;
+      lastAutoScrollUpdate = now;
+    }
+    schedule();
+  };
   let chatObserver = null;
   const bindChat = () => {
     const next = doc.querySelector('#chat');
     if (next === chat) return;
-    if (chat) chat.removeEventListener('scroll', schedule);
+    if (chat) chat.removeEventListener('scroll', onChatScroll);
     chatObserver?.disconnect();
     chat = next;
     userVisibility.apply(chat, preferences.hideUser);
@@ -1263,7 +1291,7 @@ export function startAssistant(): void {
     archiveRows = [];
     hideReader();
     if (chat) {
-      chat.addEventListener('scroll', schedule, { passive: true });
+      chat.addEventListener('scroll', onChatScroll, { passive: true });
       chatObserver = new page.MutationObserver(records => {
         for (const record of records)
           for (const node of record.addedNodes)
@@ -1373,7 +1401,7 @@ export function startAssistant(): void {
     renderCache.clear();
     messageAccess.clear();
     archiveRows = [];
-    chat?.removeEventListener('scroll', schedule);
+    chat?.removeEventListener('scroll', onChatScroll);
     chatObserver?.disconnect();
     cleanups.forEach(fn => fn());
     doc.querySelectorAll('.meow-message-bookmark-action').forEach(button => button.remove());
