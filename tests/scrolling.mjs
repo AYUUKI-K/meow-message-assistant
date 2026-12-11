@@ -15,6 +15,9 @@ const { createMessageTopReturn } = await source('message-top');
 const { createGenerationReturn } = await source('generation-return');
 const { createScrollDiagnostics, scrollGeometry } = await source('scroll-diagnostics');
 const { createAutoReader } = await source('auto-reader');
+const { createBookmarks, bookmarkSignature } = await source('bookmarks');
+const { createMessageAccess } = await source('message-access');
+const { loadAvailableRelease } = await source('release-resolver');
 
 function autoScrollFixture(onEnd = async () => false) {
   const frames = new Map();
@@ -154,6 +157,110 @@ test('short final message clamps to the available scroll range', () => {
   const f = layout({ top: 4200, height: 200, scroll: 0 });
   scrollMessageToTop(f.page, f.chat, f.message);
   assert.equal(f.chat.scrollTop, 3800);
+});
+test('floor bottom and top share scaled layout coordinates', () => {
+  const { chat, message } = layout({ scale: 1.25, top: 4200, height: 900 });
+  assert.equal(contentTop(chat, message, true), 4500);
+});
+
+test('late render revives only the pending floor after polling is exhausted', () => {
+  const c = clock();
+  let ready = false;
+  const shown = [];
+  const generation = createGenerationReturn({ page: c.page, identity: () => 'a', enabled: () => true,
+    output: id => ({ id: id ?? 12, text: 'output', swipe: 0 }),
+    returnTo: id => { if (!ready) return false; shown.push(id); return true; },
+  });
+  generation.start();
+  generation.received(12);
+  generation.complete();
+  c.advance(650);
+  ready = true;
+  generation.rendered(11);
+  c.advance(100);
+  assert.deepEqual(shown, []);
+  generation.rendered(12);
+  c.advance(100);
+  assert.deepEqual(shown, [12]);
+  generation.start();
+  generation.received(12);
+  generation.interrupt();
+  generation.rendered(12);
+  c.advance(500);
+  assert.deepEqual(shown, [12]);
+});
+
+test('bookmarks follow the original message after reindexing and stay detached after deletion', () => {
+  const stored = new Map();
+  let chat = ['first', 'saved', 'last'].map(mes => ({ mes, name: 'fixture' }));
+  const make = () => createBookmarks(
+    () => ({ getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) }),
+    floor => chat[floor] ? { signature: bookmarkSignature(chat[floor]), reference: chat[floor] } : null,
+    () => chat.map((_, floor) => floor),
+  );
+  let bookmarks = make();
+  bookmarks.load('chat');
+  bookmarks.toggle(1, 'note');
+  chat.shift();
+  bookmarks.reconcile();
+  assert.equal(bookmarks.title(0), 'note');
+  assert.equal(bookmarks.has(1), false);
+  chat = chat.map(message => ({ ...message }));
+  bookmarks = make();
+  bookmarks.load('chat');
+  assert.equal(bookmarks.title(0), 'note');
+  chat.shift();
+  bookmarks.reconcile();
+  chat.push({ mes: 'saved', name: 'fixture' });
+  bookmarks = make();
+  bookmarks.load('chat');
+  assert.equal(bookmarks.list()[0].entry.title, 'note');
+  assert.equal(bookmarks.list()[0].linked, false);
+});
+
+test('legacy bookmarks require confirmation of the candidate and keep the original record', () => {
+  const legacy = 'meow-message-bookmarks-v1:chat';
+  const stored = new Map([[legacy, '{"1":"old title"}']]);
+  const ref = { mes: 'current', name: 'fixture' };
+  const signature = bookmarkSignature(ref);
+  const bookmarks = createBookmarks(
+    () => ({ getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) }),
+    floor => floor === 1 ? { reference: ref, signature } : null,
+    () => [1],
+  );
+  bookmarks.load('chat');
+  assert.equal(bookmarks.has(1), false);
+  assert.equal(bookmarks.relink(0, 'outdated'), false);
+  assert.equal(bookmarks.relink(0, signature), true);
+  assert.equal(bookmarks.title(1), 'old title');
+  assert.equal(stored.get(legacy), '{"1":"old title"}');
+});
+
+test('message access excludes narrator and hidden/system floors from the latest assistant output', () => {
+  const chat = [{mes:'reply'}, {mes:'narrative',extra:{type:'narrator'}}, {mes:'hidden',is_system:true}, {mes:'user',is_user:true}];
+  const access = createMessageAccess({ page: {}, context: () => ({chat}), lastId: () => chat.length - 1 });
+  assert.equal(access.nearestAssistant(), 0);
+  assert.deepEqual(access.list().map(row => row.role), ['助手', '系统', '系统', '用户']);
+  access.readMessage(3);
+  chat.pop();
+  assert.throws(() => access.readMessage(3), /无法读取/);
+});
+
+test('release resolver falls back to the mirror manifest when both CDNs lack the new runtime', async () => {
+  const newFile = 'meow-1111111111111111.js', oldFile = 'meow-2222222222222222.js';
+  const primary = 'https://cdn.example/', mirror = 'https://mirror.example/';
+  const loaded = [];
+  await loadAvailableRelease({
+    manifestUrls: ['https://raw.example/latest.json', mirror + 'latest.json'],
+    assetBases: [primary, mirror],
+    fetcher: async url => {
+      if (url.includes('latest.json')) return Response.json({ version: '2.9', file: url.startsWith(mirror) ? oldFile : newFile });
+      if (url.endsWith(newFile)) return new Response('', { status: 404 });
+      return new Response('/* runtime */', { headers: { 'Content-Type': 'application/javascript; charset=utf-8' } });
+    },
+    load: async url => loaded.push(url),
+  });
+  assert.deepEqual(loaded, [mirror + oldFile]);
 });
 test('late regex layout is corrected for the same floor with bounded work', () => {
   const f = layout({ scale: 1.25 }), c = clock(f.page);

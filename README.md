@@ -39,8 +39,10 @@
 ## 更新与数据保存
 
 - **在线版**：刷新酒馆或重新启用脚本时获取最新发布；正在阅读时不会轮询更新或强制重启。
+- **更新加载器**：已安装在线版的用户可以照常加载 2.10.0。覆盖导入新版在线 JSON 一次，即可为外层加载器启用镜像回退。
 - **离线版**：保持已导入的版本，需要更新时手动下载并导入新版 JSON。
 - **收藏与备注**：按角色/群组和聊天分别保存在当前浏览器本地。阅读选项、速度和悬浮位置也保存在本地，不会自动同步到其他浏览器或设备。
+- **旧收藏**：只保存过楼层号的记录会保留原备注。在收藏夹里核对候选正文后，可点卡片确认关联当前消息。
 
 版本变化见 [更新日志](CHANGELOG.md)。
 
@@ -55,6 +57,8 @@
 
 ```sh
 npm ci
+npm run typecheck
+npm test
 npm run build
 ```
 
@@ -64,10 +68,11 @@ npm run build
 | --- | --- |
 | `assistant.ts`、`ui.ts`、`assistant.css` | 消息操作、界面结构与样式 |
 | `reading-preferences.ts`、`generation-return.ts`、`floor-search.ts` | 阅读选项、输出后回顶与楼层搜索 |
-| `message-access.ts`、`message-renderer.ts`、`html-document.ts`、`archive.ts` | 消息读取、美化渲染与目录 |
+| `message-access.ts`、`reader-view.ts`、`message-renderer.ts`、`html-document.ts` | 消息读取、阅读器生命周期与美化渲染 |
+| `bookmarks.ts`、`collection-controller.ts`、`archive.ts` | 收藏身份、目录状态和列表渲染 |
 | `auto-reader.ts`、`dock-drag.ts`、`positioning.ts` | 自动阅读、拖拽与定位 |
 | `cat-icons.ts`、`native-theme.ts` | 猫猫图标与酒馆主题取色 |
-| `online-loader.ts`、`script-metadata.ts`、`version.ts` | 在线加载、脚本信息与运行版本号 |
+| `online-loader.ts`、`release-resolver.ts`、`script-metadata.ts`、`version.ts` | 在线加载、镜像回退、脚本信息与运行版本号 |
 | `build.mjs`、`.github/workflows/publish.yml` | 打包与自动发布 |
 
 向 `main` 推送运行源码或构建配置的变更后，GitHub Actions 会自动构建，成功后发布到 `release`。完整脚本使用内容指纹文件名；在线加载器读取发布清单后加载对应脚本。

@@ -175,7 +175,8 @@ export function createHtmlDocumentRenderer({ page, doc, host, preserveLineBreaks
 
     for (const storage of inside.querySelectorAll<HTMLTemplateElement>('template[data-bird-document]')) {
       const parsed = new page.DOMParser().parseFromString(storage.content.textContent ?? '', 'text/html');
-      const token = page.crypto.randomUUID();
+      const token = Array.from(page.crypto.getRandomValues(new Uint8Array(16)),
+        value => value.toString(16).padStart(2, '0')).join('');
       const charset = parsed.createElement('meta');
       charset.setAttribute('charset', 'utf-8');
       const viewport = parsed.createElement('meta');

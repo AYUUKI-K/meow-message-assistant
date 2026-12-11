@@ -1,12 +1,14 @@
 {
   "name": "meow-message-assistant",
-  "version": "2.9.5",
+  "version": "2.10.0",
   "private": true,
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test tests/scrolling.mjs"
+    "test": "node --test tests/scrolling.mjs",
+    "typecheck": "tsc -p tsconfig.check.json"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
   }
 }

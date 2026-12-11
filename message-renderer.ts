@@ -112,6 +112,13 @@ export function createMessageRenderer({ page, doc, host, reader, context, lastId
 
   const htmlDocuments = createHtmlDocumentRenderer({ page, doc, host, preserveLineBreaks: preserveTextLineBreaks });
   const htmlFragment = htmlDocuments.createFragment;
+  const depthAfter = (id: number) => {
+    const messages = context()?.chat;
+    if (!Array.isArray(messages)) return Math.max(0, lastId() - id);
+    let depth = 0;
+    for (let next = id + 1; next < messages.length; next++) if (!messages[next]?.is_system) depth++;
+    return depth;
+  };
 
   const sanitizeContent = (root: DocumentFragment | ShadowRoot | HTMLElement) => {
     root
@@ -150,11 +157,7 @@ export function createMessageRenderer({ page, doc, host, reader, context, lastId
       const options: Record<string, unknown> = { character_name: message.name || undefined };
       if (!reader.ignoreDepth.checked) {
         // Tavern depth counts visible messages after the target floor.
-        let depth = 0;
-        if (Array.isArray(ctx?.chat)) {
-          for (let next = id + 1; next < ctx.chat.length; next++) if (!ctx.chat[next].is_system) depth++;
-        } else depth = Math.max(0, lastId() - id);
-        options.depth = depth;
+        options.depth = depthAfter(id);
       }
       // Apply display regex once, and avoid APIs that would apply it a second time.
       let text = regex(message.mes, source, 'display', options);
@@ -237,6 +240,16 @@ export function createMessageRenderer({ page, doc, host, reader, context, lastId
     return matches.length ? matches.map(match => match[1]).join('\n\n') : text;
   };
 
-  const pipeline = () => [displayRegex() || messageFormatter() || context()?.messageFormatting, markdownRenderer()];
-  return { renderContent, extractBody, sanitizeContent, ...htmlDocuments, pipeline };
+  const pipeline = () => {
+    const helper = (page as any).TavernHelper;
+    const ctx = context();
+    return [
+      typeof formatAsTavernRegexedString === 'function' ? formatAsTavernRegexedString : helper?.formatAsTavernRegexedString,
+      typeof formatAsDisplayedMessage === 'function' ? formatAsDisplayedMessage : helper?.formatAsDisplayedMessage,
+      ctx?.messageFormatting,
+      markdownRenderer(),
+      helper,
+    ];
+  };
+  return { renderContent, extractBody, sanitizeContent, ...htmlDocuments, pipeline, depthAfter };
 }

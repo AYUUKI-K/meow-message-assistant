@@ -9,10 +9,10 @@ type Options = {
 export function createGenerationReturn({ page, identity, enabled, output, returnTo, cancelReturn }: Options) {
   let active: { key: string; before: Output | null } | null = null;
   let pending: { key: string; id: number; attempts: number } | null = null;
-  let delivered = '';
+  let delivered: { key: string; message: Output } | null = null;
   let blocked = false;
   let timer = 0;
-  const signature = (key: string, message: Output) => JSON.stringify([key, message.id, message.text, message.swipe]);
+  const sameOutput = (a: Output | null | undefined, b: Output) => a?.id === b.id && a.text === b.text && a.swipe === b.swipe;
   const cancel = () => {
     cancelReturn?.();
     active = pending = null;
@@ -26,13 +26,13 @@ export function createGenerationReturn({ page, identity, enabled, output, return
     if (blocked || !enabled() || request.key !== identity()) { pending = null; return; }
     const message = output(request.id);
     if (message?.text.trim()) {
-      const key = signature(request.key, message);
-      if (key === delivered) { pending = null; return; }
-      if (returnTo(message.id)) { delivered = key; pending = null; return; }
+      if (delivered?.key === request.key && sameOutput(delivered.message, message)) { pending = null; return; }
+      if (returnTo(message.id)) { delivered = { key: request.key, message }; pending = null; return; }
     }
     // The event can precede DOM insertion, especially with non-streaming output.
     if (++request.attempts < 4) timer = page.setTimeout(execute, 100);
-    else pending = null;
+    // A matching render event can still complete the request after polling stops.
+    else timer = page.setTimeout(() => { pending = null; timer = 0; }, 5000);
   };
   const queue = (id: number) => {
     if (!enabled() || blocked || !Number.isSafeInteger(id) || id < 0) return;
@@ -42,7 +42,7 @@ export function createGenerationReturn({ page, identity, enabled, output, return
   };
   return {
     start(type?: string, _options?: unknown, dryRun?: boolean) {
-      cancel(); delivered = '';
+      cancel(); delivered = null;
       blocked = !!dryRun || type === 'quiet' || type === 'impersonate';
       if (!blocked) active = { key: identity(), before: output() };
     },
@@ -60,9 +60,10 @@ export function createGenerationReturn({ page, identity, enabled, output, return
       active = null;
       if (pending || !run || blocked || !enabled() || run.key !== identity()) return;
       const after = output();
-      if (!after || !after.text.trim() || (run.before?.id === after.id && run.before.text === after.text && run.before.swipe === after.swipe)) return;
-      if (signature(run.key, after) !== delivered) queue(after.id);
+      if (!after?.text.trim() || sameOutput(run.before, after)) return;
+      if (delivered?.key !== run.key || !sameOutput(delivered.message, after)) queue(after.id);
     },
+    interrupt() { if (pending) { cancel(); blocked = true; } },
     stop() { cancel(); blocked = true; },
     cancel,
   };

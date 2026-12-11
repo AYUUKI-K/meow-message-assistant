@@ -1,5 +1,7 @@
-import { collectArchiveRows, messagePreview, renderArchivePage, renderBookmarkPage } from './archive';
-import { createMessageAccess } from './message-access';
+import { createBookmarks } from './bookmarks';
+import { createCollectionController, type CollectionMode } from './collection-controller';
+import { createMessageAccess, type ReaderMessage } from './message-access';
+import { createReaderView } from './reader-view';
 import { createMessageRenderer } from './message-renderer';
 import { contentTop as getContentTop, findCurrentFloor, viewportBounds } from './positioning';
 import { createAssistantUi } from './ui';
@@ -10,7 +12,6 @@ import { loadReadingPreferences, saveReadingPreferences, createUserMessageVisibi
 import { createGenerationReturn } from './generation-return';
 import { createMessageTopReturn } from './message-top';
 import { createScrollDiagnostics, scrollGeometry } from './scroll-diagnostics';
-import { collectSearchRows, searchFloors, renderSearchPage, type SearchRow } from './floor-search';
 
 const KEY = '__birdFloorNavigator_v1__';
 const POSITION_KEY = 'bird-floor-position-v1';
@@ -34,27 +35,14 @@ export function startAssistant(): void {
   let frame = 0;
   let scanPending = false;
   let observedLast = -1;
-  let readerState = null;
-  let readerLoad = 0;
-  let readerLoading = false;
+  let readerState: { id: number; message: ReaderMessage; swipeId: number; raw: boolean; text: string; reference?: object } | null = null;
   let generating = false;
   let refreshTimer = 0;
   let archiveMode = false;
-  let collectionMode = 'replies';
-  let archivePage = 0;
-  let archiveRows = [];
-  let bookmarkRows = [];
-  let searchRows: SearchRow[] = [];
-  let searchRequest = 0;
-  let searchCache: { key: string; rows: SearchRow[] } | null = null;
-  let searchTimer = 0;
-  const renderCache = new Map();
-  let renderPipeline = [];
   let layoutFrame = 0;
   let chat = null;
   let messages = [];
   let identity = '';
-  let bookmarkedIds = new Map<number, string>();
   let bookmarkTitleFloor: number | null = null;
   let highlighted = null;
   let highlightTimer = 0;
@@ -107,30 +95,8 @@ export function startAssistant(): void {
     }
   };
   const chatKey = ctx => (ctx ? `${ctx.characterId ?? ''}|${ctx.groupId ?? ''}|${ctx.getCurrentChatId?.() ?? ''}` : '');
-  const bookmarkStorageKey = key => `meow-message-bookmarks-v1:${key}`;
-  const loadBookmarks = key => {
-    try {
-      const stored = JSON.parse(page.localStorage.getItem(bookmarkStorageKey(key)) || '[]');
-      const entries = Array.isArray(stored)
-        ? stored.filter(id => Number.isSafeInteger(id) && id >= 0).map(id => [id, ''])
-        : Object.entries(stored ?? {}).flatMap(([rawId, title]) => {
-            const id = Number(rawId);
-            return Number.isSafeInteger(id) && id >= 0 ? [[id, typeof title === 'string' ? title : '']] : [];
-          });
-      bookmarkedIds = new Map(entries);
-    } catch (_) {
-      bookmarkedIds = new Map();
-    }
-  };
-  const saveBookmarks = () => {
-    try {
-      page.localStorage.setItem(bookmarkStorageKey(identity), JSON.stringify(Object.fromEntries(bookmarkedIds)));
-    } catch (_) {
-      /* 存储不可用时，收藏仍在当前页面会话内有效 */
-    }
-  };
-  const isBookmarked = id => bookmarkedIds.has(id);
-  const getBookmarkTitle = id => bookmarkedIds.get(id) ?? '';
+  const isBookmarked = (id: number) => bookmarks.has(id);
+  const getBookmarkTitle = (id: number) => bookmarks.title(id);
   const findNeighborId = (from, delta) => {
     const last = lastId();
     for (let id = from + delta; id >= 0 && id <= last; id += delta)
@@ -147,13 +113,7 @@ export function startAssistant(): void {
     if (element) return element.getAttribute('is_user') === 'true' || element.dataset.role === 'user';
     try { return !!readMessage(id).is_user; } catch { return false; }
   };
-  const readerDocument = () => {
-    try {
-      return reader.frame.contentDocument;
-    } catch (_) {
-      return null;
-    }
-  };
+  const readerDocument = () => readerView.document();
   let continueReading = false;
   const autoPause = $('.auto-float');
   const autoReader = createAutoReader({
@@ -161,7 +121,7 @@ export function startAssistant(): void {
     target: () => {
       if (disposed || archiveMode || !ui.panel.hidden) return null;
       if (!readerState) return chat;
-      return readerLoading ? undefined : readerDocument()?.scrollingElement as HTMLElement ?? null;
+      return readerView.loading ? undefined : readerDocument()?.scrollingElement as HTMLElement ?? null;
     },
     surface: () => readerState ? reader.frame : chat,
     onEnd: async signal => {
@@ -180,7 +140,7 @@ export function startAssistant(): void {
         const cancel = () => finish(false);
         const loaded = () => {
           page.clearTimeout(readyTimer);
-          readyTimer = page.setTimeout(() => finish(!readerLoading), 0);
+          readyTimer = page.setTimeout(() => finish(!readerView.loading), 0);
         };
         const timeout = page.setTimeout(() => finish(false), 5000);
         signal.addEventListener('abort', cancel, { once: true });
@@ -201,17 +161,12 @@ export function startAssistant(): void {
     },
   });
   const hideReader = () => {
-    searchRequest++;
-    searchRows = [];
-    searchCache = null;
+    collections.clear();
     autoReader.pause();
-    messageRenderer.unmountDocuments();
+    readerView.hide();
     readerState = null;
     archiveMode = false;
-    readerLoad++;
-    readerLoading = false;
     reader.panel.hidden = reader.mask.hidden = true;
-    reader.frame.removeAttribute('srcdoc');
     setReaderTools(false);
   };
   const currentFloor = () => findCurrentFloor(page, doc, chat, messages);
@@ -272,13 +227,12 @@ export function startAssistant(): void {
       nextKey = chatKey(ctx);
     if (nextKey !== identity) {
       identity = nextKey;
-      loadBookmarks(identity);
+      bookmarks.load(identity);
       syncMessageBookmarkButtons();
       history = [];
       generation++;
       messageAccess.clear();
-      renderCache.clear();
-      archiveRows = [];
+      readerView.clearCache();
       ui.status.textContent = '';
       hideReader();
     }
@@ -350,7 +304,7 @@ export function startAssistant(): void {
         swipeId: readerState.swipeId,
         raw: readerState.raw,
         offset: readerDocument()?.scrollingElement?.scrollTop ?? 0,
-        message: context()?.chat?.[readerState.id],
+        message: readerState.reference,
         key: identity,
       };
     const el = currentFloor();
@@ -526,6 +480,16 @@ export function startAssistant(): void {
   }
   const messageAccess = createMessageAccess({ page, context, lastId });
   const { readMessage, nearestAssistant } = messageAccess;
+  const bookmarks = createBookmarks(() => page.localStorage, messageAccess.bookmarkIdentity,
+    () => Array.from({ length: lastId() + 1 }, (_, id) => id), () => {
+      const chat = context()?.chat;
+      return Array.isArray(chat) ? chat : undefined;
+    });
+  const collections = createCollectionController({ page, doc, ui: archive, messages: messageAccess, bookmarks,
+    hideUser: () => preferences.hideUser, visible: () => archiveMode && !disposed, status: showStatus });
+  const reconcileBookmarks = () => {
+    for (const id of bookmarks.reconcile()) syncMessageBookmarkButton(floorElement(id));
+  };
   function updateSwipeControls() {
     if (!readerState) return;
     const { message, swipeId } = readerState;
@@ -541,87 +505,13 @@ export function startAssistant(): void {
     reader.raw.textContent = readerState.raw ? '预览' : '原文';
   }
   const messageRenderer = createMessageRenderer({ page, doc, host, reader, context, lastId });
-  const renderReaderContent = (id, message) => messageRenderer.renderContent(id, message);
-  const extractBody = text => messageRenderer.extractBody(text);
-  applyTheme();
-  const showReader = (id, message, offset = 0, options = {}) => {
-    const swipeId = Math.max(
-      0,
-      Math.min(
-        message.swipes.length - 1,
-        options.swipeId ?? (readerState?.id === id ? readerState.swipeId : message.swipe_id),
-      ),
-    );
-    const raw = options.raw ?? (readerState?.id === id ? readerState.raw : false);
-    const text = message.swipes[swipeId] ?? '';
-    const pipeline = messageRenderer.pipeline();
-    if (pipeline.some((fn, index) => fn !== renderPipeline[index])) {
-      renderCache.clear();
-      renderPipeline = pipeline;
-    }
-    const cacheKey = JSON.stringify([
-      id,
-      swipeId,
-      raw,
-      message.name,
-      message.is_user,
-      message.is_system,
-      message.extra?.type,
-      reader.ignoreDepth.checked,
-      reader.bodyOnly.checked,
-      reader.start.value,
-      reader.end.value,
-      reader.ignoreDepth.checked ? 0 : lastId(),
-    ]);
-    const cached = renderCache.get(cacheKey);
-    let bodyHtml;
-    if (cached?.text === text) {
-      bodyHtml = cached.html;
-      renderCache.delete(cacheKey);
-      renderCache.set(cacheKey, cached);
-    } else {
-      let template;
-      if (raw) {
-        template = doc.createElement('template');
-        const pre = doc.createElement('pre');
-        pre.textContent = text || '（此回复暂为空）';
-        template.content.appendChild(pre);
-      } else template = renderReaderContent(id, { ...message, mes: extractBody(text) || '（此回复暂为空）' });
-      messageRenderer.sanitizeContent(template.content);
-      messageRenderer.prepareDocuments(template.content);
-      bodyHtml = template.innerHTML;
-      renderCache.set(cacheKey, { text, html: bodyHtml });
-      // 限制条目和总字符数，避免多次翻阅长期占用内存。
-      let size = [...renderCache.values()].reduce((sum, value) => sum + value.text.length + value.html.length, 0);
-      while (renderCache.size > 6 || size > 2000000) {
-        const key = renderCache.keys().next().value,
-          value = renderCache.get(key);
-        size -= value.text.length + value.html.length;
-        renderCache.delete(key);
-      }
-    }
-    const body = doc.createElement('body');
-    body.classList.add('mes_text');
-    body.innerHTML = bodyHtml;
-    const wrapperStyle = doc.createElement('style');
-    wrapperStyle.textContent = 'content,meow_fm,snow{display:block}';
-    body.prepend(wrapperStyle);
-    messageRenderer.unmountDocuments();
-    const load = ++readerLoad;
-    readerLoading = true;
-    readerState = { id, message, swipeId, raw, text };
-    archiveMode = false;
-    archive.panel.hidden = true;
-    reader.frame.hidden = false;
-    $('.reader-swipes').hidden = $('.reader-actions').hidden = false;
-    $('.reader-auto').hidden = false;
-    reader.panel.hidden = reader.mask.hidden = false;
-    reader.title.textContent = `第 ${id} 楼${message.name ? ` · ${message.name}` : ''}`;
-    reader.frame.onload = () => {
-      if (disposed || load !== readerLoad || !readerState) return;
-      const inside = readerDocument();
-      readerLoading = false;
-      if (!inside) return;
+  const readerView = createReaderView({
+    doc, host, frame: reader.frame, renderer: messageRenderer,
+    depthKey: id => JSON.stringify([reader.ignoreDepth.checked, reader.bodyOnly.checked,
+      reader.start.value, reader.end.value, reader.ignoreDepth.checked ? 0 : messageRenderer.depthAfter(id)]),
+    themeCss: nativeTheme.readerCss,
+    onError: showStatus,
+    onLoad(inside) {
       nativeTheme.syncReader(inside);
       messageRenderer.mountDocuments(inside, {
         onInteraction: () => {
@@ -634,7 +524,6 @@ export function startAssistant(): void {
           else if (!closeReaderTools()) exitReader();
         },
       });
-      inside.scrollingElement.scrollTop = offset;
       inside.addEventListener('pointerdown', autoReader.pause, { passive: true });
       inside.addEventListener('wheel', autoReader.pause, { passive: true });
       inside.addEventListener('keydown', event => {
@@ -653,8 +542,31 @@ export function startAssistant(): void {
           else if (!closeReaderTools()) exitReader();
         }
       });
-    };
-    reader.frame.srcdoc = `<!doctype html><html data-theme="${host.dataset.theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http: data: blob:; style-src 'unsafe-inline' https: http:; font-src https: http: data:; script-src 'unsafe-inline' https: http: blob:; frame-src 'self' about: data: blob:; form-action 'none'; base-uri 'none'"><style>${nativeTheme.readerCss()}body{margin:0 auto;max-width:1100px;padding:20px;color:var(--text);background:var(--bg);font:16px/1.85 system-ui,-apple-system,'Microsoft YaHei',sans-serif;overflow-wrap:anywhere}img,svg,video{max-width:100%;height:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}table{max-width:100%;display:block;overflow:auto}a{color:var(--link)}em{color:var(--em)}blockquote{margin:12px 0;padding-left:16px;border-left:3px solid var(--border)}*{box-sizing:border-box}@media(max-width:1199px){body{padding:20px}}@media(max-width:600px){body{padding:14px 16px;line-height:1.8}}</style></head>${body.outerHTML}</html>`;
+    },
+  });
+  applyTheme();
+  const showReader = (id: number, message: ReaderMessage, offset = 0,
+    options: { swipeId?: number; raw?: boolean; focus?: boolean } = {}) => {
+    const swipeId = Math.max(
+      0,
+      Math.min(
+        message.swipes.length - 1,
+        options.swipeId ?? (readerState?.id === id ? readerState.swipeId : message.swipe_id),
+      ),
+    );
+    const raw = options.raw ?? (readerState?.id === id ? readerState.raw : false);
+    const text = message.swipes[swipeId] ?? '';
+    const html = readerView.compose(id, message, swipeId, raw);
+    readerState = { id, message, swipeId, raw, text, reference: context()?.chat?.[id] };
+    archiveMode = false;
+    collections.clear();
+    archive.panel.hidden = true;
+    reader.frame.hidden = false;
+    $('.reader-swipes').hidden = $('.reader-actions').hidden = false;
+    $('.reader-auto').hidden = false;
+    reader.panel.hidden = reader.mask.hidden = false;
+    reader.title.textContent = `第 ${id} 楼${message.name ? ` · ${message.name}` : ''}`;
+    readerView.show(html, offset);
     closePanel();
     ui.toast.hidden = true;
     if (options.focus !== false) reader.panel.focus({ preventScroll: true });
@@ -759,7 +671,7 @@ export function startAssistant(): void {
       return;
     }
     const before = snapshot();
-    const top = contentTop(el) + (bottom ? Math.max(0, el.getBoundingClientRect().height - chat.clientHeight) : 0);
+    const top = getContentTop(chat, el, bottom);
     if (Math.abs(chat.scrollTop - Math.max(0, Math.min(chat.scrollHeight - chat.clientHeight, top))) < 2) return;
     saveHistory(before);
     scrollTo(top);
@@ -822,16 +734,15 @@ export function startAssistant(): void {
   listen(reader.bookmark, 'click', () => {
     if (!readerState || archiveMode) return;
     const id = readerState.id;
-    if (isBookmarked(id)) bookmarkedIds.delete(id);
-    else bookmarkedIds.set(id, reader.bookmarkTitle.value.trim());
-    saveBookmarks();
+    bookmarks.toggle(id, reader.bookmarkTitle.value.trim());
+    collections.invalidate();
     syncMessageBookmarkButton(floorElement(id));
     update();
   });
   listen(reader.bookmarkTitle, 'input', () => {
     if (!readerState || !isBookmarked(readerState.id)) return;
-    bookmarkedIds.set(readerState.id, reader.bookmarkTitle.value.trim());
-    saveBookmarks();
+    bookmarks.rename(readerState.id, reader.bookmarkTitle.value.trim());
+    collections.invalidate();
   });
   listen(doc, 'click', event => {
     const action = event.target?.closest?.('.meow-message-bookmark-action');
@@ -841,9 +752,8 @@ export function startAssistant(): void {
     const message = action.closest('.mes[mesid]');
     const id = Number(message?.getAttribute('mesid'));
     if (!Number.isSafeInteger(id) || id < 0) return;
-    if (isBookmarked(id)) bookmarkedIds.delete(id);
-    else bookmarkedIds.set(id, '');
-    saveBookmarks();
+    bookmarks.toggle(id, '');
+    collections.invalidate();
     updateMessageBookmarkButton(action, id);
     update();
     showStatus(isBookmarked(id) ? `已收藏第 ${id} 楼，可在喵喵助手的收藏夹中添加备注。` : `已取消第 ${id} 楼的收藏。`);
@@ -872,15 +782,19 @@ export function startAssistant(): void {
   const refreshReader = () => {
     if (busy || disposed || !readerState || archiveMode) return;
     try {
-      const message = readMessage(readerState.id);
+      const native = context()?.chat;
+      const id = readerState.reference && Array.isArray(native) ? native.indexOf(readerState.reference) : readerState.id;
+      if (id < 0) {
+        exitReader();
+        showStatus('正在阅读的消息已删除。');
+        return;
+      }
+      const message = readMessage(id);
       const swipeId = Math.min(readerState.swipeId, message.swipes.length - 1);
-      if (message.swipes[swipeId] !== readerState.text)
-        showReader(readerState.id, message, readerDocument()?.scrollingElement?.scrollTop ?? 0, {
-          swipeId,
-          focus: false,
-        });
+      if (id !== readerState.id || message.swipes[swipeId] !== readerState.text)
+        showReader(id, message, readerDocument()?.scrollingElement?.scrollTop ?? 0, { swipeId, raw: readerState.raw, focus: false });
       else {
-        readerState.message = message;
+        readerState = { ...readerState, message, swipeId };
         updateSwipeControls();
       }
     } catch (error) {
@@ -900,7 +814,7 @@ export function startAssistant(): void {
   listen(reader.refresh, 'click', () =>
     runNavigation(async token => {
       if (!readerState || archiveMode) return;
-      renderCache.clear();
+      readerView.clearCache();
       await goTo(readerState.id, token, true, readerDocument()?.scrollingElement?.scrollTop ?? 0, { focus: false });
     }),
   );
@@ -918,87 +832,20 @@ export function startAssistant(): void {
   listen(ui.view, 'click', () => openMessage());
   listen(ui.swipes, 'click', () => openMessage(true));
   listen(reader.latest, 'click', () => openMessage(false, true));
-  const renderArchive = () => {
-    const request = ++searchRequest;
-    if (collectionMode === 'search') {
-      const query = archive.search.value;
-      const key = JSON.stringify([query, preferences.hideUser, archive.hideBookmarks.checked]);
-      if (searchCache?.key === key) {
-        archivePage = renderSearchPage(doc, archive, searchCache.rows, archivePage, query);
-        return;
-      }
-      archive.previous.disabled = archive.next.disabled = true;
-      archive.page.textContent = '正在搜索…';
-      archive.list.replaceChildren();
-      searchFloors(searchRows, query,
-        row => (!preferences.hideUser || row.role !== '用户') && (!archive.hideBookmarks.checked || !isBookmarked(row.id)),
-        () => disposed || !archiveMode || collectionMode !== 'search' || request !== searchRequest,
-        () => new Promise(resolve => page.setTimeout(resolve, 0)),
-      ).then(rows => {
-        if (!rows || disposed || request !== searchRequest) return;
-        searchCache = { key, rows };
-        archivePage = renderSearchPage(doc, archive, rows, archivePage, query);
-      });
-      return;
-    }
-    const result = collectionMode === 'bookmarks'
-      ? renderBookmarkPage(doc, archive, preferences.hideUser ? bookmarkRows.filter(row => row.role !== '用户') : bookmarkRows, archivePage, archive.search.value)
-      : renderArchivePage(
-          doc,
-          archive,
-          preferences.hideUser ? archiveRows.filter(row => row.role !== '用户') : archiveRows,
-          archivePage,
-          archive.search.value,
-          archive.hideBookmarks.checked,
-          isBookmarked,
-        );
-    archivePage = result.page;
-  };
-  const openCollection = mode => {
+  const openCollection = (mode: CollectionMode) => {
     if (busy) return;
     autoReader.pause();
     setReaderTools(false);
     $('.reader-auto').hidden = true;
     update();
-    collectionMode = mode;
-    searchCache = null;
-    if (mode === 'bookmarks') {
-      bookmarkRows = [...bookmarkedIds.entries()].sort(([a], [b]) => a - b).map(([id, title]) => {
-        try {
-          const message = readMessage(id);
-          const text = String(message.swipes?.[message.swipe_id] ?? message.mes ?? '');
-          return {
-            id,
-            title,
-            role: message.is_user ? '用户' : message.is_system || message.extra?.type === 'narrator' ? '系统' : '助手',
-            preview: messagePreview(text),
-          };
-        } catch (_) {
-          return { id, title, role: '消息暂不可读', preview: '' };
-        }
-      });
-      archive.hideBookmarks.closest('label').hidden = true;
-      archive.search.placeholder = '搜索备注标题、楼层或内容';
-    } else if (mode === 'search') {
-      searchRows = collectSearchRows(context()?.chat, page, lastId());
-      archive.hideBookmarks.closest('label').hidden = false;
-      archive.search.placeholder = '输入楼层号、角色名或正文关键词';
-    } else {
-      archiveRows = collectArchiveRows(context()?.chat, page, lastId());
-      archive.hideBookmarks.closest('label').hidden = false;
-      archive.search.placeholder = '搜索楼层、角色或内容';
-    }
     if (!readerState && !archiveMode) saveHistory(snapshot());
     archiveMode = true;
-    archivePage = 0;
-    archive.search.value = '';
     reader.panel.hidden = reader.mask.hidden = false;
     archive.panel.hidden = false;
     reader.frame.hidden = true;
     $('.reader-swipes').hidden = $('.reader-actions').hidden = true;
-    reader.title.textContent = mode === 'search' ? '搜索楼层' : mode === 'bookmarks' ? '收藏夹' : '回复目录';
+    reader.title.textContent = collections.open(mode);
     closePanel();
-    renderArchive();
     update();
     place();
     archive.search.focus({ preventScroll: true });
@@ -1029,13 +876,13 @@ export function startAssistant(): void {
       const anchor = currentFloor();
       const offset = anchor && chat ? chat.scrollTop - contentTop(anchor) : 0;
       preferences[key] = input.checked;
+      if (key === 'returnTop' && !input.checked) generationReturn.cancel();
       shadow.querySelectorAll<HTMLInputElement>(selector).forEach(other => other.checked = input.checked);
       saveReadingPreferences(page, preferences);
       if (key === 'hideUser') {
         userVisibility.apply(chat, preferences.hideUser);
         if (anchor?.getClientRects().length) scrollTo(contentTop(anchor) + offset);
-        searchCache = null;
-        if (archiveMode) { archivePage = 0; renderArchive(); }
+        collections.filter();
         scan();
       }
       update();
@@ -1044,28 +891,19 @@ export function startAssistant(): void {
   listen($('.reader-archive'), 'click', openArchive);
   listen(reader.bookmarks, 'click', openBookmarks);
   listen(ui.viewBookmarks, 'click', openBookmarks);
-  listen(archive.search, 'input', () => {
-    page.clearTimeout(searchTimer);
-    searchTimer = page.setTimeout(() => {
-      archivePage = 0;
-      renderArchive();
-    }, 150);
-  });
-  listen(archive.hideBookmarks, 'change', () => {
-    archivePage = 0;
-    renderArchive();
-  });
-  listen(archive.previous, 'click', () => {
-    archivePage--;
-    renderArchive();
-  });
-  listen(archive.next, 'click', () => {
-    archivePage++;
-    renderArchive();
-  });
+  listen(archive.search, 'input', collections.input);
+  listen(archive.hideBookmarks, 'change', collections.filter);
+  listen(archive.previous, 'click', () => collections.move(-1));
+  listen(archive.next, 'click', () => collections.move(1));
   listen(archive.list, 'click', event => {
     const card = event.target.closest('.history-card');
-    if (!card) return;
+    if (!card || !collections.current) return;
+    if (card.dataset.bookmarkReview !== undefined) {
+      const floor = collections.review(Number(card.dataset.bookmarkReview));
+      if (floor !== undefined) { syncMessageBookmarkButton(floorElement(floor)); update(); }
+      return;
+    }
+    if (!/^\d+$/.test(card.dataset.floor ?? '')) return;
     runNavigation(async token => {
       const before = readerState ? snapshot() : null;
       await goTo(Number(card.dataset.floor), token, true, 0, { raw: false });
@@ -1266,6 +1104,12 @@ export function startAssistant(): void {
     },
   });
   cleanups.push(() => generationReturn.cancel());
+  for (const name of ['wheel', 'touchstart', 'pointerdown'])
+    listen(doc, name, generationReturn.interrupt, { capture: true, passive: true });
+  listen(doc, 'keydown', event => {
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Escape'].includes(event.key))
+      generationReturn.interrupt();
+  }, { capture: true });
   let lastAutoScrollUpdate = -Infinity;
   const onChatScroll = () => {
     if (autoReader.running) {
@@ -1287,8 +1131,7 @@ export function startAssistant(): void {
     generation++;
     history = [];
     messageAccess.clear();
-    renderCache.clear();
-    archiveRows = [];
+    readerView.clearCache();
     hideReader();
     if (chat) {
       chat.addEventListener('scroll', onChatScroll, { passive: true });
@@ -1308,15 +1151,11 @@ export function startAssistant(): void {
     if (chatKey(context()) !== identity || lastId() !== observedLast) schedule();
     if (generating && readerState && !archiveMode) scheduleRefresh();
   }, 1000);
-  for (const name of ['MESSAGE_RECEIVED', 'MESSAGE_DELETED', 'USER_MESSAGE_RENDERED', 'CHARACTER_MESSAGE_RENDERED']) {
-    if (typeof eventOn === 'function' && typeof tavern_events !== 'undefined' && tavern_events[name]) {
-      const subscription = eventOn(tavern_events[name], scan);
-      cleanups.push(() => subscription.stop());
-    }
-  }
   if (typeof eventOn === 'function' && typeof tavern_events !== 'undefined') {
     if (tavern_events.MESSAGE_RECEIVED) {
       const sub = eventOn(tavern_events.MESSAGE_RECEIVED, (id, type) => {
+        scan();
+        collections.invalidate();
         if (preferences.returnTop) scrollDiagnostics.record('message-received', typeof id === 'number' ? id : undefined);
         generationReturn.received(id, type);
       });
@@ -1324,6 +1163,9 @@ export function startAssistant(): void {
     }
     if (tavern_events.CHARACTER_MESSAGE_RENDERED) {
       const sub = eventOn(tavern_events.CHARACTER_MESSAGE_RENDERED, id => {
+        scan();
+        collections.invalidate();
+        scheduleRefresh();
         if (preferences.returnTop) scrollDiagnostics.record('message-rendered', typeof id === 'number' ? id : undefined);
         generationReturn.rendered(id);
       });
@@ -1334,8 +1176,10 @@ export function startAssistant(): void {
       generation++;
       history = [];
       messageAccess.clear();
-      renderCache.clear();
-      archiveRows = [];
+      readerView.clearCache();
+      identity = chatKey(context());
+      bookmarks.load(identity);
+      syncMessageBookmarkButtons();
       generating = false;
       ui.status.textContent = '';
       hideReader();
@@ -1344,12 +1188,32 @@ export function startAssistant(): void {
     });
     cleanups.push(() => onChanged.stop());
     if (tavern_events.SETTINGS_UPDATED) {
-      const sub = eventOn(tavern_events.SETTINGS_UPDATED, () => renderCache.clear());
+      const sub = eventOn(tavern_events.SETTINGS_UPDATED, () => readerView.clearCache());
       cleanups.push(() => sub.stop());
     }
-    for (const name of ['MESSAGE_SWIPED', 'MESSAGE_UPDATED', 'CHARACTER_MESSAGE_RENDERED', 'MESSAGE_SWIPE_DELETED']) {
+    if (tavern_events.USER_MESSAGE_RENDERED) {
+      const sub = eventOn(tavern_events.USER_MESSAGE_RENDERED, () => { scan(); collections.invalidate(); });
+      cleanups.push(() => sub.stop());
+    }
+    for (const name of ['MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_SWIPE_DELETED']) {
       if (tavern_events[name]) {
-        const sub = eventOn(tavern_events[name], scheduleRefresh);
+        const sub = eventOn(tavern_events[name], data => {
+          messageAccess.clear();
+          if (name === 'MESSAGE_DELETED') reconcileBookmarks();
+          else {
+            const floor = typeof data === 'number' ? data : data?.messageId;
+            if (Number.isSafeInteger(floor)) {
+              for (const id of bookmarks.refresh(floor)) syncMessageBookmarkButton(floorElement(id));
+              if (name === 'MESSAGE_SWIPE_DELETED' && readerState?.id === floor &&
+                  Number.isSafeInteger(data?.swipeId) && data.swipeId >= 0 && data.swipeId < readerState.swipeId) {
+                readerState.swipeId--;
+              }
+            }
+          }
+          collections.invalidate();
+          if (name === 'MESSAGE_DELETED') scan();
+          scheduleRefresh();
+        });
         cleanups.push(() => sub.stop());
       }
     }
@@ -1389,18 +1253,15 @@ export function startAssistant(): void {
     disposed = true;
     autoReader.pause();
     generation++;
-    reader.frame.onload = null;
     hideReader();
     page.cancelAnimationFrame(frame);
     page.cancelAnimationFrame(layoutFrame);
     page.clearInterval(interval);
     page.clearTimeout(toastTimer);
     page.clearTimeout(refreshTimer);
-    page.clearTimeout(searchTimer);
     clearHighlight();
-    renderCache.clear();
+    readerView.clearCache();
     messageAccess.clear();
-    archiveRows = [];
     chat?.removeEventListener('scroll', onChatScroll);
     chatObserver?.disconnect();
     cleanups.forEach(fn => fn());
@@ -1411,7 +1272,7 @@ export function startAssistant(): void {
   page[KEY] = { destroy };
   listen(window, 'pagehide', destroy, { once: true });
   identity = chatKey(context());
-  loadBookmarks(identity);
+  bookmarks.load(identity);
   bindChat();
   syncMessageBookmarkButtons();
   update();

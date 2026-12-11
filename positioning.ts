@@ -6,14 +6,19 @@ export function findCurrentFloor(
 ): HTMLElement | null {
   if (!chat || !chat.getClientRects().length) return null;
   const bounds = chat.getBoundingClientRect();
-  const top = Math.max(bounds.top + chat.clientTop, 0);
-  const bottom = Math.min(bounds.top + chat.clientTop + chat.clientHeight, page.innerHeight);
-  if (bottom <= top) return null;
+  const viewport = viewportBounds(page);
+  const scale = blockScale(chat, bounds);
+  const clientTop = bounds.top + chat.clientTop * scale;
+  const top = Math.max(clientTop, viewport.y);
+  const bottom = Math.min(clientTop + chat.clientHeight * scale, viewport.y + viewport.height);
+  const left = Math.max(bounds.left, viewport.x);
+  const right = Math.min(bounds.right, viewport.x + viewport.width);
+  if (bottom <= top || right <= left) return null;
   const line = top + Math.min(72, (bottom - top) * 0.2);
 
   // Prefer the element actually under the reading line, including message iframes.
   for (const ratio of [0.5, 0.25, 0.75]) {
-    const x = Math.max(0, Math.min(page.innerWidth - 1, bounds.left + bounds.width * ratio));
+    const x = left + (right - left) * ratio;
     for (const hit of doc.elementsFromPoint(x, line)) {
       const element = hit.closest('.mes[mesid]') as HTMLElement | null;
       if (element && chat.contains(element) && /^\d+$/.test(element.getAttribute('mesid') ?? '')) return element;
@@ -48,12 +53,18 @@ export function findCurrentFloor(
   return nearest;
 }
 
-export function contentTop(chat: HTMLElement, element: HTMLElement): number {
-  const rect = chat.getBoundingClientRect();
+function blockScale(chat: HTMLElement, rect: DOMRect) {
   // Rects include theme zoom/transforms; scrollTop and clientTop use layout pixels.
   const scale = chat.offsetHeight > 0 ? rect.height / chat.offsetHeight : 1;
-  const units = Number.isFinite(scale) && scale > 0 ? scale : 1;
-  return chat.scrollTop + (element.getBoundingClientRect().top - rect.top) / units - chat.clientTop;
+  return Number.isFinite(scale) && scale > 0 ? scale : 1;
+}
+
+export function contentTop(chat: HTMLElement, element: HTMLElement, bottom = false): number {
+  const rect = chat.getBoundingClientRect();
+  const message = element.getBoundingClientRect();
+  const scale = blockScale(chat, rect);
+  const top = chat.scrollTop + (message.top - rect.top) / scale - chat.clientTop;
+  return top + (bottom ? Math.max(0, message.height / scale - chat.clientHeight) : 0);
 }
 
 export function viewportBounds(page: Window & typeof globalThis) {
